@@ -1,47 +1,51 @@
 # Acoustic Gatekeeper
 
-Framework-neutral middleware for semantic voice interruption and context-aware filler orchestration.
+Framework-neutral middleware that helps voice agents handle two common conversational failures:
 
-> **Alpha:** The provider-neutral engine, bounded asyncio runtime, AgentVault event translation, classifier/filler strategies, and offline contract suite are implemented. Live AgentVault + STT/TTS latency and listening evidence is still pending.
+1. **False barge-ins:** a listener saying "yeah" or "mm-hmm" should not automatically stop the agent.
+2. **Tool-call dead air:** long-running work should produce short, context-aware fillers instead of silence.
 
-## The problem
+Acoustic Gatekeeper sits between an existing voice/agent stack and its host application. It consumes normalized lifecycle events, applies conversational policy, and returns typed actions. It does **not** replace the agent framework, STT, TTS, media server, or telephony layer.
 
-Voice platforms can detect that a user spoke. That does not mean every utterance should stop the agent:
+> **Status: public alpha.** The provider-neutral engine, bounded asyncio runtime, AgentVault adapter, classifiers, filler strategy, and offline contract tests are implemented. A live AgentVault voice integration and real latency/listening measurements remain pending.
 
-```text
-“yeah”                         → keep speaking
-“mm-hmm, right”                → keep speaking
-“actually, check the blue one” → interrupt the active turn
-```
+## What it does
 
-Agent frameworks also tend to go silent while tools execute. Acoustic Gatekeeper converts structured tool activity into fillers that reflect the work in progress:
-
-```text
-inventory tool starts          → “I’m checking current inventory.”
-shipping tool starts           → “I’m checking inventory and delivery options.”
-tool reports progress          → “I’m comparing nearby warehouses.”
-last tool finishes             → stop filler; resume the real response
-```
-
-Acoustic Gatekeeper does not replace an agent framework, STT, TTS, media server, or telephony stack. It consumes normalized events and emits typed actions that an existing host executes.
-
-## How it fits
+| Situation | Gatekeeper decision |
+| --- | --- |
+| User says "mm-hmm" while the agent speaks | Continue the current response |
+| Partial transcript is not stable enough to classify | Wait for the final transcript |
+| User says "actually, check the red one" | Cancel the active generation and flush queued audio |
+| A tool starts running | Start a filler based on its safe, user-visible activity |
+| Tool progress changes | Update the filler with current progress |
+| The final active tool finishes | Stop the filler |
+| A cancelled generation emits a late event | Ignore the stale event |
 
 ```text
-Existing STT ── speech events ──┐
-                               ▼
-Agent/tool runtime ── events ─► GatekeeperEngine
-                               │
-                               ├── ContinueSpeech
-                               ├── WaitForFinalTranscript
-                               ├── InterruptTurn + FlushAudio
-                               └── Start/Update/StopFiller
-                                           │
-                                           ▼
-                            Existing host / TTS / media runtime
+STT speech events ---------+
+                           |
+Agent/tool events -------->+--> GatekeeperEngine --> typed actions --> host application
+                                                         |               |
+                                                         |               +-- cancel agent work
+                                                         |               +-- flush queued audio
+                                                         |               +-- synthesize filler
+                                                         |               +-- continue speaking
+                                                         |
+                                                         +-- no direct provider calls
 ```
 
-The core package has no runtime dependency on AgentVault, LangGraph, LiveKit, Pipecat, an STT/TTS vendor, or a model SDK.
+The host remains responsible for executing every action through its own framework and audio APIs.
+
+## Why identities matter
+
+Every event carries the identities needed to make asynchronous voice behavior safe:
+
+- `session_id` isolates callers or conversations;
+- `turn_id` identifies the conversational turn;
+- `generation_id` identifies cancellable agent work;
+- `tool_call_id` distinguishes concurrent calls, including calls to the same tool.
+
+These identifiers let the engine make repeated events idempotent and reject late events from cancelled generations.
 
 ## Quick example
 
@@ -76,45 +80,48 @@ async def main() -> None:
         )
     )
 
-    filler_actions = await engine.handle(
-        ToolCallStarted(
-            session_id="session-1",
-            turn_id="turn-1",
-            generation_id="generation-1",
-            tool_call_id="call-1",
-            tool_name="inventory_lookup",
-            user_visible_action="checking current inventory",
-            safe_arguments={"product": "blue model"},
+    print(
+        await engine.handle(
+            ToolCallStarted(
+                session_id="session-1",
+                turn_id="turn-1",
+                generation_id="generation-1",
+                tool_call_id="call-1",
+                tool_name="inventory_lookup",
+                user_visible_action="checking current inventory",
+                safe_arguments={"product": "blue model"},
+            )
         )
     )
-    print(filler_actions)
 
-    progress_actions = await engine.handle(
-        ToolCallProgress(
-            session_id="session-1",
-            turn_id="turn-1",
-            generation_id="generation-1",
-            tool_call_id="call-1",
-            message="comparing nearby warehouses",
+    print(
+        await engine.handle(
+            ToolCallProgress(
+                session_id="session-1",
+                turn_id="turn-1",
+                generation_id="generation-1",
+                tool_call_id="call-1",
+                message="comparing nearby warehouses",
+            )
         )
     )
-    print(progress_actions)
 
-    interruption_actions = await engine.handle(
-        UserSpeechFinal(
-            session_id="session-1",
-            text="Actually, check the red model instead.",
+    print(
+        await engine.handle(
+            UserSpeechFinal(
+                session_id="session-1",
+                text="Actually, check the red model instead.",
+            )
         )
     )
-    print(interruption_actions)
 
 
 asyncio.run(main())
 ```
 
-The engine returns values; it does not call your TTS provider or cancel your agent behind your back. A host adapter executes the returned actions using its native APIs.
+The engine returns actions such as `StartFiller`, `UpdateFiller`, `InterruptTurn`, and `FlushAudio`. It never calls a TTS provider or cancels an agent behind the host application's back.
 
-## Core contract
+## Event and action contract
 
 Representative input events:
 
@@ -135,180 +142,104 @@ Representative output actions:
 - `StartFiller` / `UpdateFiller` / `StopFiller`
 - `IgnoreEvent`
 
-Events use explicit `session_id`, `turn_id`, `generation_id`, and `tool_call_id` values. This is how the engine distinguishes concurrent same-name tools, makes repeated events idempotent, and rejects late work from cancelled generations.
+See [the middleware contract](docs/MIDDLEWARE_CONTRACT.md) for event ordering, ownership, idempotency, and lifecycle rules.
 
-See [the middleware contract](docs/MIDDLEWARE_CONTRACT.md) for ordering and lifecycle rules.
+## Integration model
 
-## Async runtime
-
-`GatekeeperEngine.handle()` can be called directly. Applications that want a bounded queue and sequential action execution can use `AsyncGatekeeperRuntime`:
+`GatekeeperEngine.handle()` can be embedded directly. Applications that need bounded input buffering and ordered action execution can use `AsyncGatekeeperRuntime` with a small host adapter:
 
 ```python
 from acoustic_gatekeeper import AsyncGatekeeperRuntime, GatekeeperEngine
 
 
-class MyHost:
+class VoiceHost:
     async def execute(self, action) -> None:
-        # Map typed actions to native agent/audio/TTS operations.
+        # Map each typed action to native agent, TTS, and audio operations.
         ...
 
 
 runtime = AsyncGatekeeperRuntime(
     engine=GatekeeperEngine(),
-    host=MyHost(),
+    host=VoiceHost(),
     max_queue_size=128,
 )
 ```
 
-`GatekeeperPipeline` remains as a backward-named façade over this runtime. It no longer owns provider or transport infrastructure.
+Framework support is intentionally adapter-based. AgentVault is the first adapter: AgentVault owns agent execution, tools, and streaming; Acoustic Gatekeeper supplies interruption and filler policy around its lifecycle events. Token deltas remain on the application's existing agent-to-TTS path.
 
-## AgentVault integration
+See [the AgentVault integration guide](docs/AGENTVAULT_INTEGRATION.md) for required fields, cancellation mapping, safe telemetry, and the live acceptance scenario.
 
-`AgentVaultEventAdapter` translates structured AgentVault reasoning events into normalized tool lifecycle events. Token deltas stay on the application’s existing AgentVault-to-TTS path.
+## Classification and fillers
 
-```python
-from acoustic_gatekeeper.adapters.agentvault import AgentVaultEventAdapter
+The default `LexicalBackchannelClassifier` is deterministic and dependency-free. It handles normalized single- and multi-word backchannels such as `yeah`, `got it`, and `mm-hmm, right`.
 
-adapter = AgentVaultEventAdapter(
-    session_id="session-1",
-    turn_id="turn-1",
-    generation_id="generation-1",
-)
-
-event = adapter.translate(
-    {
-        "type": "reasoning_step",
-        "data": {
-            "type": "tool_progress",
-            "tool_call_id": "call-1",
-            "message": "comparing nearby warehouses",
-        },
-    }
-)
-```
-
-AgentVault tool events must include a unique `tool_call_id` or `call_id`. Falling back to tool names would corrupt state when the same tool is invoked concurrently, so strict mode rejects that input.
-
-The intended combined story is narrow:
-
-> AgentVault executes and streams the agent. Acoustic Gatekeeper adds conversational interruption and filler policy around those events.
-
-See [the AgentVault integration contract](docs/AGENTVAULT_INTEGRATION.md) for required event fields, cancellation mapping, telemetry wiring, and the live acceptance scenario.
-
-## Classification
-
-The default `LexicalBackchannelClassifier` is deterministic and dependency-free. It normalizes case, punctuation, hyphens, and whitespace, and supports multi-word or repeated backchannels such as `"got it"` and `"mm-hmm, right"`.
-
-`SemanticBackchannelClassifier` is optional:
+An optional semantic classifier can be installed with:
 
 ```powershell
 python -m pip install -e ".[semantic]"
 ```
 
-Classifiers implement a small async protocol, so applications can inject locale-specific or model-based policies without changing the engine.
+Both classifier and filler behavior are replaceable through small async protocols. The default `TemplateFillerStrategy` combines active tool contexts, favors current progress, avoids immediate repetition, and returns text for the host to synthesize.
 
-## Fillers
+Only explicitly safe, user-visible tool information should be sent to Gatekeeper. Arbitrary tool arguments and results should never be exposed as filler text.
 
-The default `TemplateFillerStrategy`:
+## Install and verify
 
-- renders from safe, user-visible tool actions;
-- clubs concurrent tool contexts into one phrase;
-- prioritizes live progress over static descriptions;
-- tracks recent outputs and avoids consecutive repetition;
-- returns text only—the host owns synthesis and playback.
-
-Applications may provide deterministic banks, callbacks, locale-specific renderers, or optional LLM strategies behind the same `FillerStrategy` protocol.
-
-Only explicitly safe arguments/progress should be placed in Gatekeeper events. The engine intentionally does not expose arbitrary tool inputs or results in speech.
-
-## Installation and tests
-
-Requires Python 3.12 or newer.
+Acoustic Gatekeeper requires Python 3.12 or newer.
 
 ```powershell
 python -m pip install -e ".[dev]"
 python -m pytest -q
-```
-
-Current offline verification:
-
-```text
-79 passed
-```
-
-Run the credential-free example:
-
-```powershell
+python -m ruff check src tests examples scripts
 python examples/basic_middleware.py
 ```
 
-The suite covers:
+The current offline suite contains 79 passing tests covering interruption decisions, partial-to-final idempotency, concurrent tools, dynamic fillers, stale-event rejection, runtime backpressure and failures, AgentVault translation, telemetry behavior, and PCM transition helpers.
 
-- idle first-turn behavior;
-- stable/unstable and multi-word backchannels;
-- ambiguous and genuine interruptions;
-- partial-to-final interruption idempotency;
-- same-name concurrent tools with unique call IDs;
-- live tool-progress fillers;
-- context removal and filler shutdown;
-- stale and duplicate event rejection;
-- bounded runtime lifecycle and host failure propagation;
-- AgentVault translation;
-- semantic fallback behavior;
-- telemetry thread/overflow behavior;
-- PCM zero-crossing and fade helpers;
-- session and turn cleanup.
-
-These are offline contract tests. They do not establish live provider latency, acoustic quality, or production readiness.
-
-Run the classifier evaluation harness:
+The bundled classifier dataset is a 20-case smoke fixture for exercising the evaluation harness:
 
 ```powershell
 python scripts/evaluate_classifier.py
 ```
 
-The bundled 20-case JSON is explicitly a harness smoke fixture, not a representative benchmark. Replace it with a reviewed labeled dataset before publishing accuracy, false-interruption, or missed-command rates.
+It is not a representative benchmark and must not be used to claim real-world accuracy.
 
-## Project structure
+## Repository map
 
 ```text
 src/acoustic_gatekeeper/
-├── events.py                 # normalized framework-neutral inputs
-├── actions.py                # typed host-facing outputs
-├── state.py                  # isolated per-session/turn state
-├── engine.py                 # conversational policy engine
-├── runtime.py                # bounded asyncio event/action runtime
-├── ports.py                  # host execution protocol
-├── classification/           # lexical + optional semantic classifiers
-├── fillers/                  # filler contracts + deterministic strategy
-├── adapters/agentvault.py    # optional AgentVault event translation
-└── pipeline/                 # runtime façade, telemetry, PCM helpers
+|-- events.py                 # normalized framework-neutral inputs
+|-- actions.py                # typed host-facing outputs
+|-- state.py                  # isolated session and turn state
+|-- engine.py                 # conversational policy engine
+|-- runtime.py                # bounded asyncio runtime
+|-- ports.py                  # host execution protocol
+|-- classification/           # lexical and optional semantic classifiers
+|-- fillers/                  # filler protocol and deterministic strategy
+|-- adapters/agentvault.py    # AgentVault event translation
+`-- pipeline/                 # facade, telemetry, and PCM helpers
 ```
 
-## Scope and status
+## Current boundary
 
-Built and offline-validated:
+Implemented and offline-tested:
 
-- framework-neutral event/action engine;
-- explicit session/turn/generation/tool identities;
-- idle-versus-agent/filler-speaking interruption behavior;
-- deterministic and semantic classifier paths;
-- dynamic tool start/progress/finish filler actions;
-- recency-aware template filler strategy;
-- cancellation and stale-event isolation;
-- bounded asyncio runtime;
-- strict AgentVault event adapter;
-- telemetry and PCM helper tests.
+- framework-neutral events and actions;
+- turn-aware backchannel and interruption policy;
+- tool-start, progress, and completion fillers;
+- cancellation, duplicate-event, and stale-event handling;
+- bounded async event processing;
+- strict AgentVault event translation;
+- replaceable classifier and filler strategies.
 
-Still required before broader readiness claims:
+Still needed before production-readiness claims:
 
-- live AgentVault cancellation wiring and end-to-end voice demo;
-- one real host integration with STT, TTS, and transport;
-- command-to-audio-stop and filler-start latency measurements;
-- labeled classifier evaluation beyond unit fixtures;
-- listening tests for interruption transitions and filler naturalness;
-- a second framework adapter proving portability in practice;
-- a successful remote CI run and an explicit project license;
-- a versioned public alpha release after the live proof is recorded.
+- a live AgentVault + STT + TTS + media integration;
+- end-to-end cancellation and audio-flush validation;
+- latency measurements for interruption and filler onset;
+- a reviewed, labeled classifier dataset;
+- listening tests for transitions and filler naturalness;
+- a second adapter demonstrating framework portability;
+- a versioned public release and explicit license.
 
-The detailed historical audit is in [CURRENT_IMPLEMENTATION_STATUS.md](CURRENT_IMPLEMENTATION_STATUS.md). Resume-oriented context and claim boundaries are in [RESUME_PROJECT_CONTEXT.md](RESUME_PROJECT_CONTEXT.md).
+This repository currently demonstrates the middleware policy and integration contract. It does not claim to be a complete voice platform or a production-validated audio stack.
