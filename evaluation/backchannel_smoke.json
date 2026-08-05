@@ -1,0 +1,25 @@
+{
+  "description": "Curated harness smoke fixture. Not a representative accuracy benchmark.",
+  "cases": [
+    {"text": "yeah", "label": "backchannel"},
+    {"text": "Yeah!", "label": "backchannel"},
+    {"text": "mm-hmm", "label": "backchannel"},
+    {"text": "mm-hmm, right", "label": "backchannel"},
+    {"text": "got it", "label": "backchannel"},
+    {"text": "I see.", "label": "backchannel"},
+    {"text": "okay", "label": "backchannel"},
+    {"text": "sure", "label": "backchannel"},
+    {"text": "uh-huh", "label": "backchannel"},
+    {"text": "cool", "label": "backchannel"},
+    {"text": "stop", "label": "command"},
+    {"text": "actually change that", "label": "command"},
+    {"text": "check the blue model instead", "label": "command"},
+    {"text": "wait, that is wrong", "label": "command"},
+    {"text": "cancel the request", "label": "command"},
+    {"text": "yeah stop", "label": "command"},
+    {"text": "okay but use another address", "label": "command"},
+    {"text": "what about tomorrow", "label": "command"},
+    {"text": "no, listen", "label": "command"},
+    {"text": "start over", "label": "command"}
+  ]
+}

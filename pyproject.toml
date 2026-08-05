@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "acoustic-gatekeeper"
+version = "0.1.0"
+description = "Framework-neutral middleware for semantic voice interruption and context-aware filler orchestration."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2.0",
+    "pytest>=7.0",
+    "ruff>=0.15.0",
+    "numpy>=1.24.0"
+]
+semantic = [
+    "numpy>=1.24.0",
+    "sentence-transformers>=2.2.2"
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/acoustic_gatekeeper"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
